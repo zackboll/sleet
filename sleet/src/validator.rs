@@ -1,5 +1,6 @@
 //! Structural validation of OMS JSON messages against an XSD-derived schema.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -410,6 +411,11 @@ fn validate_simple_type(
     let value_kind_for_type = resolve_simple_value_kind(schema, declared_type)
         .unwrap_or_else(|| SimpleValueKind::from_primitive(&primitive));
 
+    // The value handed to facet evaluation. It is the original JSON value for
+    // every primitive except xs:hexBinary, whose XML whitespace normalization
+    // must be visible to the length, pattern, and enumeration facets.
+    let mut facet_value = Cow::Borrowed(value);
+
     match value_kind_for_type {
         SimpleValueKind::Boolean => {
             if !value.is_boolean() {
@@ -516,12 +522,19 @@ fn validate_simple_type(
                     found: value_kind(value),
                 });
             };
-            if !validate_hex_binary(text) {
+            let normalized = collapse_hex_binary_whitespace(text);
+            if !validate_hex_binary(normalized) {
                 return Err(ValidationError::FacetViolation {
                     path: path.to_owned(),
                     facet: "lexicalRepresentation".to_owned(),
                     detail: format!("value '{text}' is not a valid xs:hexBinary"),
                 });
+            }
+            // Facets must measure the same normalized lexical value that
+            // passed primitive validation; only allocate when padding was
+            // actually removed.
+            if normalized.len() != text.len() {
+                facet_value = Cow::Owned(Value::String(normalized.to_owned()));
             }
         }
         SimpleValueKind::Base64Binary => {
@@ -542,7 +555,7 @@ fn validate_simple_type(
         }
     }
 
-    validate_facets(schema, st, value, path, &primitive)
+    validate_facets(schema, st, &facet_value, path, &primitive)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -706,6 +719,20 @@ fn validate_date(s: &str) -> bool {
 
 fn validate_time(s: &str) -> bool {
     TIME_REGEX.is_match(s)
+}
+
+/// Apply the `whiteSpace="collapse"` normalization that XML Schema fixes for
+/// `xs:hexBinary` before lexical validation.
+///
+/// Collapse replaces tab, line feed, and carriage return with space, folds
+/// runs of spaces, and removes leading and trailing spaces. The hexBinary
+/// lexical grammar admits no interior space, so for any value that can be
+/// valid, collapse is exactly trimming those four characters from the ends;
+/// interior whitespace survives and is then rejected by the lexical check.
+/// Only the XML whitespace set is removed: Unicode spaces such as `U+00A0`
+/// are deliberately not stripped.
+fn collapse_hex_binary_whitespace(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\n', '\r'])
 }
 
 fn validate_hex_binary(s: &str) -> bool {
@@ -2078,13 +2105,58 @@ mod tests {
           </xs:restriction>
         </xs:simpleType>
       </xs:element>
+      <xs:element name="Raw" type="xs:hexBinary" minOccurs="0"/>
+      <xs:element name="Marker" type="EmptyMarkerType" minOccurs="0"/>
+      <xs:element name="PatternTag" type="UpperTagType" minOccurs="0"/>
+      <xs:element name="KnownKey" type="KnownKeyType" minOccurs="0"/>
+      <xs:element name="Label" type="TwoCharLabelType" minOccurs="0"/>
     </xs:sequence>
   </xs:complexType>
+  <xs:simpleType name="EmptyMarkerType">
+    <xs:restriction base="xs:hexBinary">
+      <xs:length value="0"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="UpperTagType">
+    <xs:restriction base="xs:hexBinary">
+      <xs:pattern value="[0-9A-F]{4}"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="KnownKeyType">
+    <xs:restriction base="xs:hexBinary">
+      <xs:enumeration value="0080FF"/>
+      <xs:enumeration value="DEADBEEF"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="TwoCharLabelType">
+    <xs:restriction base="xs:string">
+      <xs:length value="2"/>
+    </xs:restriction>
+  </xs:simpleType>
   <xs:element name="BinaryMessage" type="BinaryMessageType"/>
 </xs:schema>"#,
         )
         .expect("hexBinary fixture should parse")
     }
+
+    /// Leading/trailing paddings built only from the four XML whitespace
+    /// characters that `whiteSpace="collapse"` removes: space, tab, LF, CR.
+    const XML_WHITESPACE_PADDINGS: [(&str, &str); 5] = [
+        ("", ""),
+        (" ", " "),
+        (" \t", "\r\n"),
+        ("\n\t", " \r"),
+        ("\r\n\t ", "\t\n \r"),
+    ];
+
+    fn padded(value: &str) -> Vec<String> {
+        XML_WHITESPACE_PADDINGS
+            .iter()
+            .map(|(lead, trail)| format!("{lead}{value}{trail}"))
+            .collect()
+    }
+
+    const SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     fn facet_failure(err: &ValidationError) -> (&str, &str) {
         match err {
@@ -2196,6 +2268,300 @@ mod tests {
                 expected: "string",
                 found: "number",
             } if path == "BinaryMessage.Hash"
+        ));
+    }
+
+    #[test]
+    fn unrestricted_hex_binary_accepts_xml_whitespace_padding() {
+        let schema = Schema::new();
+        let hex_st = schema
+            .simple_types
+            .get("xs:hexBinary")
+            .expect("xs:hexBinary");
+
+        for spelling in ["0080ff", "0080FF", "0080Ff", SHA256_HEX] {
+            for value in padded(spelling) {
+                assert!(
+                    validate_simple_type(&schema, hex_st, &json!(value), "root").is_ok(),
+                    "{value:?} should be accepted as xs:hexBinary"
+                );
+            }
+        }
+
+        // A zero-length hexBinary value may be written as nothing but XML
+        // whitespace; collapse reduces it to the empty lexical value.
+        for value in padded("") {
+            assert!(
+                validate_simple_type(&schema, hex_st, &json!(value), "root").is_ok(),
+                "{value:?} should be accepted as an empty xs:hexBinary"
+            );
+        }
+    }
+
+    #[test]
+    fn padded_hex_binary_counts_the_same_octets_as_unpadded_end_to_end() {
+        let schema = hex_binary_schema();
+
+        for (field, spelling) in [
+            ("Hash", SHA256_HEX.to_owned()),
+            ("Hash", SHA256_HEX.to_uppercase()),
+            ("Blob", "ABCD".to_owned()),
+            ("Blob", "deadbeef".to_owned()),
+            ("BlobAlias", "abCD".to_owned()),
+            ("Tag", "BEEF".to_owned()),
+            ("Raw", "0080ff".to_owned()),
+            ("Raw", String::new()),
+        ] {
+            for value in padded(&spelling) {
+                let message = json!({ "BinaryMessage": { field: value } });
+                let result = validate_oms_json(&schema, &message)
+                    .unwrap_or_else(|err| panic!("{field}={value:?} should be accepted: {err:?}"));
+                assert_eq!(result.message_name, "BinaryMessage");
+            }
+        }
+
+        let nested = json!({
+            "BinaryMessage": { "Envelope": { "Hash": format!(" \t{SHA256_HEX}\r\n") } }
+        });
+        assert!(validate_oms_json(&schema, &nested).is_ok());
+    }
+
+    #[test]
+    fn padded_hex_binary_with_wrong_octet_count_reports_length_facets() {
+        let schema = hex_binary_schema();
+
+        for (field, spelling, facet) in [
+            ("Hash", "AB".repeat(16), "length"),
+            ("Hash", "AB".repeat(33), "length"),
+            ("Blob", "AB".to_owned(), "minLength"),
+            ("Blob", "DEADBEEF00".to_owned(), "maxLength"),
+            ("BlobAlias", "AB".to_owned(), "minLength"),
+            ("BlobAlias", "DEADBEEF00".to_owned(), "maxLength"),
+            ("Tag", "BE".to_owned(), "length"),
+            ("Tag", "BEEF00".to_owned(), "length"),
+            ("Marker", "00".to_owned(), "length"),
+        ] {
+            for value in padded(&spelling) {
+                let message = json!({ "BinaryMessage": { field: value } });
+                let err = validate_oms_json(&schema, &message).expect_err("octet count mismatch");
+                assert_eq!(
+                    facet_failure(&err),
+                    (format!("BinaryMessage.{field}").as_str(), facet),
+                    "{field}={value:?}"
+                );
+            }
+        }
+
+        let nested = json!({
+            "BinaryMessage": { "Envelope": { "Hash": format!("\n{}\n", "0A".repeat(16)) } }
+        });
+        let err = validate_oms_json(&schema, &nested).expect_err("16 octets violate length=32");
+        assert_eq!(
+            facet_failure(&err),
+            ("BinaryMessage.Envelope.Hash", "length")
+        );
+    }
+
+    #[test]
+    fn whitespace_only_hex_binary_satisfies_zero_length() {
+        let schema = hex_binary_schema();
+
+        for value in padded("") {
+            let message = json!({ "BinaryMessage": { "Marker": value } });
+            assert!(
+                validate_oms_json(&schema, &message).is_ok(),
+                "{value:?} should satisfy length=0"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_binary_rejects_interior_and_non_xml_whitespace() {
+        let schema = hex_binary_schema();
+
+        for malformed in [
+            // Whitespace between hex digits is not removed by collapse.
+            "00 80ff",
+            "0080\tff",
+            "00\n80ff",
+            "0080\rff",
+            " 00 80ff ",
+            // Only space, tab, LF, and CR are XML whitespace.
+            "\u{A0}0080ff",
+            "0080ff\u{A0}",
+            "\u{2003}0080ff",
+            "\u{FEFF}0080ff",
+            "0080ff\u{85}",
+            "\u{B}0080ff",
+            "\u{C}0080ff",
+            // Still odd or non-hex after normalization.
+            " 0080f ",
+            " 0g ",
+            "\t\n0080fg\r",
+            " not_hex! ",
+        ] {
+            let message = json!({ "BinaryMessage": { "Raw": malformed } });
+            let err = validate_oms_json(&schema, &message)
+                .expect_err("interior or non-XML whitespace should be rejected");
+            assert_eq!(
+                facet_failure(&err),
+                ("BinaryMessage.Raw", "lexicalRepresentation"),
+                "{malformed:?}"
+            );
+        }
+
+        // Constrained types still fail primitive validation before any length
+        // facet runs, even when the malformed value is padded.
+        let odd = format!(" {}f\n", "AB".repeat(32));
+        let interior = format!("\t{} {}\r", "AB".repeat(16), "AB".repeat(16));
+        for malformed in [odd.as_str(), interior.as_str()] {
+            let message = json!({ "BinaryMessage": { "Hash": malformed } });
+            let err = validate_oms_json(&schema, &message).expect_err("malformed hexBinary");
+            assert_eq!(
+                facet_failure(&err),
+                ("BinaryMessage.Hash", "lexicalRepresentation"),
+                "{malformed:?}"
+            );
+        }
+
+        for value in [json!(12), json!(true)] {
+            let message = json!({ "BinaryMessage": { "Raw": value } });
+            let err = validate_oms_json(&schema, &message).expect_err("non-string hexBinary");
+            assert!(
+                matches!(
+                    err,
+                    ValidationError::TypeMismatch { ref path, expected: "string", .. }
+                        if path == "BinaryMessage.Raw"
+                ),
+                "{value}: {err:?}"
+            );
+        }
+
+        // Arrays and objects are rejected structurally before simple-type
+        // validation in a message; the primitive check itself still reports
+        // a type mismatch for them.
+        let hex_st = schema
+            .simple_types
+            .get("xs:hexBinary")
+            .expect("xs:hexBinary");
+        for value in [
+            json!([" 0080ff "]),
+            json!({ "hex": " 0080ff " }),
+            json!(null),
+        ] {
+            let err = validate_simple_type(&schema, hex_st, &value, "root").unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ValidationError::TypeMismatch {
+                        expected: "string",
+                        ..
+                    }
+                ),
+                "{value}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_binary_pattern_and_enumeration_examine_normalized_value() {
+        let schema = hex_binary_schema();
+
+        for value in padded("BEEF") {
+            let message = json!({ "BinaryMessage": { "PatternTag": value } });
+            assert!(
+                validate_oms_json(&schema, &message).is_ok(),
+                "{value:?} should match [0-9A-F]{{4}} after normalization"
+            );
+        }
+        for value in padded("beef") {
+            let message = json!({ "BinaryMessage": { "PatternTag": value } });
+            let err = validate_oms_json(&schema, &message).expect_err("lowercase violates pattern");
+            assert_eq!(
+                facet_failure(&err),
+                ("BinaryMessage.PatternTag", "pattern"),
+                "{value:?}"
+            );
+        }
+
+        for spelling in ["0080FF", "DEADBEEF"] {
+            for value in padded(spelling) {
+                let message = json!({ "BinaryMessage": { "KnownKey": value } });
+                assert!(
+                    validate_oms_json(&schema, &message).is_ok(),
+                    "{value:?} should match the enumerated spelling after normalization"
+                );
+            }
+        }
+        // Enumeration compares the normalized lexical spelling only; hexBinary
+        // value-space equivalence of differently cased spellings is unchanged.
+        for spelling in ["0080ff", "BEEF"] {
+            for value in padded(spelling) {
+                let message = json!({ "BinaryMessage": { "KnownKey": value } });
+                let err = validate_oms_json(&schema, &message).expect_err("not enumerated");
+                assert_eq!(
+                    facet_failure(&err),
+                    ("BinaryMessage.KnownKey", "enumeration"),
+                    "{value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_primitives_keep_their_whitespace_behavior() {
+        let schema = hex_binary_schema();
+
+        // xs:string is whiteSpace="preserve": padding counts toward length.
+        for label in ["AB", " A", "A\n"] {
+            let message = json!({ "BinaryMessage": { "Label": label } });
+            assert!(
+                validate_oms_json(&schema, &message).is_ok(),
+                "{label:?} has two characters"
+            );
+        }
+        for label in ["A", " AB ", "\tAB\n", "ABC"] {
+            let message = json!({ "BinaryMessage": { "Label": label } });
+            let err =
+                validate_oms_json(&schema, &message).expect_err("string length counts padding");
+            assert_eq!(
+                facet_failure(&err),
+                ("BinaryMessage.Label", "length"),
+                "{label:?}"
+            );
+        }
+
+        // Padding is not admitted for the other lexically validated builtins.
+        let builtins = Schema::new();
+        for (type_name, padded_value) in [
+            ("xs:dateTime", " 2026-10-07T14:30:00Z "),
+            ("xs:date", "\t2026-10-07\n"),
+            ("xs:time", " 14:30:00Z\r\n"),
+        ] {
+            let st = builtins.simple_types.get(type_name).expect(type_name);
+            let err =
+                validate_simple_type(&builtins, st, &json!(padded_value), "root").unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+                ),
+                "{type_name} {padded_value:?}: {err:?}"
+            );
+        }
+
+        // xs:base64Binary keeps its existing lexical rules unchanged.
+        let b64_st = builtins
+            .simple_types
+            .get("xs:base64Binary")
+            .expect("xs:base64Binary");
+        assert!(
+            validate_simple_type(&builtins, b64_st, &json!("SGVsbG8gV29ybGQ="), "root").is_ok()
+        );
+        let err = validate_simple_type(&builtins, b64_st, &json!(" SGVsbG8 "), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
         ));
     }
 }

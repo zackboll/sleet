@@ -840,6 +840,61 @@ mod tests {
     }
 
     #[test]
+    fn hex_binary_facets_agree_on_one_lexical_value() {
+        // The validator hands `validate` the already-normalized hexBinary
+        // lexical value, so enumeration, pattern, and the octet count all
+        // examine the same spelling.
+        let (compiled, warnings) = CompiledFacets::compile(&[
+            Facet::Length(3),
+            Facet::Pattern("[0-9a-f]{6}".to_owned()),
+            Facet::Enumeration("0080ff".to_owned()),
+        ]);
+        assert!(warnings.is_empty());
+        assert!(
+            compiled
+                .validate(&json!("0080ff"), "xs:hexBinary", "root")
+                .is_ok()
+        );
+        let error = compiled
+            .validate(&json!("0080FF"), "xs:hexBinary", "root")
+            .expect_err("enumeration compares the lexical spelling");
+        assert_eq!(error.facet, "enumeration");
+
+        let (no_enumeration, _) =
+            CompiledFacets::compile(&[Facet::Length(3), Facet::Pattern("[0-9a-f]{6}".to_owned())]);
+        let error = no_enumeration
+            .validate(&json!("0080FF"), "xs:hexBinary", "root")
+            .expect_err("uppercase violates the lowercase pattern");
+        assert_eq!(error.facet, "pattern");
+        let error = no_enumeration
+            .validate(&json!("0080ffaa"), "xs:hexBinary", "root")
+            .expect_err("four octets violate length=3");
+        assert_eq!(error.facet, "pattern");
+        let (length_only, _) = CompiledFacets::compile(&[Facet::Length(3)]);
+        let error = length_only
+            .validate(&json!("0080ffaa"), "xs:hexBinary", "root")
+            .expect_err("four octets violate length=3");
+        assert_eq!(error.facet, "length");
+        assert_eq!(error.detail, "length 4 != 3");
+    }
+
+    #[test]
+    fn string_length_facet_counts_xml_whitespace_padding() {
+        // xs:string is whiteSpace="preserve"; nothing is trimmed for it.
+        let (compiled, _) = CompiledFacets::compile(&[Facet::Length(6)]);
+        assert!(
+            compiled
+                .validate(&json!("0080ff"), "xs:string", "root")
+                .is_ok()
+        );
+        let error = compiled
+            .validate(&json!(" 0080ff "), "xs:string", "root")
+            .expect_err("padding counts toward string length");
+        assert_eq!(error.facet, "length");
+        assert_eq!(error.detail, "length 8 != 6");
+    }
+
+    #[test]
     fn string_length_facet_still_counts_characters() {
         let (compiled, _) = CompiledFacets::compile(&[Facet::Length(2)]);
         assert!(
