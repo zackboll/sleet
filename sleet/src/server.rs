@@ -396,7 +396,12 @@ async fn connection_loop(
                         awaiting_pong = false;
                         last_activity = time::Instant::now();
                     }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(Message::Close(_))) => {
+                        // Tungstenite queues the Close reply when reading the peer's frame.
+                        let _ = time::timeout(Duration::from_secs(5), ws.flush()).await;
+                        break;
+                    }
+                    Some(Err(_)) | None => break,
                 }
             }
         }
@@ -889,7 +894,7 @@ mod tests {
     use std::io;
     use std::sync::Arc;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     use futures_util::{SinkExt, StreamExt};
@@ -900,6 +905,8 @@ mod tests {
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     use tokio_util::sync::CancellationToken;
 
     use crate::config;
@@ -981,16 +988,25 @@ mod tests {
         spawn_server_custom(idle_timeout_seconds, &[]).await
     }
 
-    /// Spawn a test server with optional idle timeout and per-service topic
-    /// binding overrides.
-    ///
-    /// Each entry in `svc_topic_bindings` is `(service_filename, toml_fragment)`
-    /// where `toml_fragment` contains `[[topic_bindings]]` sections to append to
-    /// the service's TOML file.
     async fn spawn_server_custom(
         idle_timeout_seconds: Option<u64>,
         svc_topic_bindings: &[(&str, &str)],
     ) -> (u16, CancellationToken, JoinHandle<()>) {
+        let (port, shutdown, handle, _) =
+            spawn_server_with_count(idle_timeout_seconds, svc_topic_bindings).await;
+        (port, shutdown, handle)
+    }
+
+    /// Spawn a test server with optional idle timeout and per-service topic
+    /// binding overrides, exposing the active connection count for cleanup checks.
+    ///
+    /// Each entry in `svc_topic_bindings` is `(service_filename, toml_fragment)`
+    /// where `toml_fragment` contains `[[topic_bindings]]` sections to append to
+    /// the service's TOML file.
+    async fn spawn_server_with_count(
+        idle_timeout_seconds: Option<u64>,
+        svc_topic_bindings: &[(&str, &str)],
+    ) -> (u16, CancellationToken, JoinHandle<()>, Arc<AtomicU64>) {
         let port = pick_free_port().expect("pick free port");
 
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1065,15 +1081,16 @@ mod tests {
 
         let shutdown = CancellationToken::new();
         let shutdown_for_server = shutdown.clone();
+        let active_connections = Arc::new(AtomicU64::new(0));
+        let server_count = Arc::clone(&active_connections);
         let handle = tokio::spawn(async move {
-            let active_connections = Arc::new(AtomicU64::new(0));
             let ready = Arc::new(AtomicBool::new(false));
             let _ = super::run(
                 cfg,
                 schema,
                 router,
                 shutdown_for_server,
-                active_connections,
+                server_count,
                 ready,
             )
             .await;
@@ -1089,7 +1106,7 @@ mod tests {
             sleep(Duration::from_millis(20)).await;
         }
 
-        (port, shutdown, handle)
+        (port, shutdown, handle, active_connections)
     }
 
     async fn shutdown_server(shutdown: CancellationToken, handle: JoinHandle<()>) {
@@ -1165,6 +1182,30 @@ mod tests {
         }
     }
 
+    async fn assert_reciprocal_close(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        frame: Option<CloseFrame>,
+    ) {
+        ws.send(Message::Close(frame.clone()))
+            .await
+            .expect("send client Close");
+        let reply = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("wait for reciprocal Close");
+        assert!(
+            matches!(&reply, Some(Ok(Message::Close(actual))) if actual == &frame),
+            "expected reciprocal Close {frame:?} before TCP EOF, got {reply:?}"
+        );
+        assert!(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("wait for server EOF after Close")
+                .is_none()
+        );
+    }
+
     async fn init_verbose(
         ws: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -1189,6 +1230,86 @@ mod tests {
             resp,
             ServerOp::Err { error, .. } if error.to_string() == expected.to_string()
         ));
+    }
+
+    #[tokio::test]
+    async fn peer_close_normal_is_reciprocated() {
+        let (port, shutdown, handle) = spawn_server().await;
+        let mut ws = connect_with_owp(port).await;
+        init_verbose(&mut ws, "svc1").await;
+        assert_reciprocal_close(
+            &mut ws,
+            Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "".into(),
+            }),
+        )
+        .await;
+        shutdown_server(shutdown, handle).await;
+    }
+
+    #[tokio::test]
+    async fn peer_close_empty_before_init_is_reciprocated() {
+        let (port, shutdown, handle) = spawn_server().await;
+        let mut ws = connect_with_owp(port).await;
+        assert_reciprocal_close(&mut ws, None).await;
+        shutdown_server(shutdown, handle).await;
+    }
+
+    async fn check_subscriber_departure(graceful: bool) {
+        let (port, shutdown, handle, active_connections) = spawn_server_with_count(None, &[]).await;
+        let mut departing = connect_with_owp(port).await;
+        let mut survivor = connect_with_owp(port).await;
+        for ws in [&mut departing, &mut survivor] {
+            init_verbose(ws, "svc1").await;
+            ws.send(Message::Text("SUB shared Msg mission workers".into()))
+                .await
+                .expect("subscribe to queue group");
+            assert_eq!(recv_text(ws).await, "+OK");
+        }
+        assert_eq!(active_connections.load(Ordering::Relaxed), 2);
+
+        if graceful {
+            assert_reciprocal_close(
+                &mut departing,
+                Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "finished listening".into(),
+                }),
+            )
+            .await;
+        }
+        drop(departing);
+
+        timeout(Duration::from_secs(2), async {
+            // The count is decremented after the departing connection's router cleanup.
+            while active_connections.load(Ordering::Relaxed) != 1 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            // A stale round-robin member would take one of these messages;
+            // removing the survivor's same SID would lose both.
+            for _ in 0..2 {
+                survivor
+                    .send(Message::Text("PUB mission {\"Msg\":{}}".into()))
+                    .await
+                    .expect("publish from surviving client");
+                assert_eq!(recv_text(&mut survivor).await, "+OK");
+                assert_eq!(recv_text(&mut survivor).await, "MSG shared {\"Msg\":{}}");
+            }
+        })
+        .await
+        .expect("departing connection cleaned up and surviving subscription still routes");
+        shutdown_server(shutdown, handle).await;
+    }
+
+    #[tokio::test]
+    async fn peer_close_with_reason_cleans_up_subscriptions() {
+        check_subscriber_departure(true).await;
+    }
+
+    #[tokio::test]
+    async fn peer_close_abrupt_loss_cleans_up_subscriptions() {
+        check_subscriber_departure(false).await;
     }
 
     #[tokio::test]
