@@ -411,9 +411,8 @@ fn validate_simple_type(
     let value_kind_for_type = resolve_simple_value_kind(schema, declared_type)
         .unwrap_or_else(|| SimpleValueKind::from_primitive(&primitive));
 
-    // The value handed to facet evaluation. It is the original JSON value for
-    // every primitive except xs:hexBinary, whose XML whitespace normalization
-    // must be visible to the length, pattern, and enumeration facets.
+    // Facets see the same lexical value as primitive validation. Only
+    // xs:time, xs:dateTime and xs:hexBinary need normalization here.
     let mut facet_value = Cow::Borrowed(value);
 
     match value_kind_for_type {
@@ -466,7 +465,7 @@ fn validate_simple_type(
                 });
             }
         }
-        SimpleValueKind::DateTime => {
+        SimpleValueKind::DateTime | SimpleValueKind::Time => {
             let Some(text) = value.as_str() else {
                 return Err(ValidationError::TypeMismatch {
                     path: path.to_owned(),
@@ -474,12 +473,21 @@ fn validate_simple_type(
                     found: value_kind(value),
                 });
             };
-            if !validate_date_time(text) {
+            let normalized = collapse_xml_whitespace_for_lexical_check(text);
+            let (type_name, valid) = if matches!(value_kind_for_type, SimpleValueKind::DateTime) {
+                ("xs:dateTime", validate_date_time(normalized))
+            } else {
+                ("xs:time", validate_time(normalized.as_bytes()))
+            };
+            if !valid {
                 return Err(ValidationError::FacetViolation {
                     path: path.to_owned(),
                     facet: "lexicalRepresentation".to_owned(),
-                    detail: format!("value '{text}' is not a valid xs:dateTime"),
+                    detail: format!("value '{text}' is not a valid {type_name}"),
                 });
+            }
+            if normalized.len() != text.len() {
+                facet_value = Cow::Owned(Value::String(normalized.to_owned()));
             }
         }
         SimpleValueKind::Date => {
@@ -498,22 +506,6 @@ fn validate_simple_type(
                 });
             }
         }
-        SimpleValueKind::Time => {
-            let Some(text) = value.as_str() else {
-                return Err(ValidationError::TypeMismatch {
-                    path: path.to_owned(),
-                    expected: "string",
-                    found: value_kind(value),
-                });
-            };
-            if !validate_time(text) {
-                return Err(ValidationError::FacetViolation {
-                    path: path.to_owned(),
-                    facet: "lexicalRepresentation".to_owned(),
-                    detail: format!("value '{text}' is not a valid xs:time"),
-                });
-            }
-        }
         SimpleValueKind::HexBinary => {
             let Some(text) = value.as_str() else {
                 return Err(ValidationError::TypeMismatch {
@@ -522,7 +514,7 @@ fn validate_simple_type(
                     found: value_kind(value),
                 });
             };
-            let normalized = collapse_hex_binary_whitespace(text);
+            let normalized = collapse_xml_whitespace_for_lexical_check(text);
             if !validate_hex_binary(normalized) {
                 return Err(ValidationError::FacetViolation {
                     path: path.to_owned(),
@@ -693,10 +685,6 @@ fn builtin_value_kind(type_name: &str) -> Option<SimpleValueKind> {
     }
 }
 
-static DATETIME_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^-?\d{4,}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$").expect("valid regex")
-});
-
 static DATE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^-?\d{4,}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$",
@@ -704,35 +692,99 @@ static DATE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
-static TIME_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$")
-        .expect("valid regex")
-});
-
-fn validate_date_time(s: &str) -> bool {
-    DATETIME_REGEX.is_match(s)
-}
-
 fn validate_date(s: &str) -> bool {
     DATE_REGEX.is_match(s)
 }
 
-fn validate_time(s: &str) -> bool {
-    TIME_REGEX.is_match(s)
+fn collapse_xml_whitespace_for_lexical_check(s: &str) -> &str {
+    // Interior XML whitespace would collapse to a space, which the temporal
+    // and hexBinary grammars reject. Trimming only XML whitespace at the edges
+    // therefore gives the collapsed spelling for every accepted value.
+    s.trim_matches([' ', '\t', '\n', '\r'])
 }
 
-/// Apply the `whiteSpace="collapse"` normalization that XML Schema fixes for
-/// `xs:hexBinary` before lexical validation.
-///
-/// Collapse replaces tab, line feed, and carriage return with space, folds
-/// runs of spaces, and removes leading and trailing spaces. The hexBinary
-/// lexical grammar admits no interior space, so for any value that can be
-/// valid, collapse is exactly trimming those four characters from the ends;
-/// interior whitespace survives and is then rejected by the lexical check.
-/// Only the XML whitespace set is removed: Unicode spaces such as `U+00A0`
-/// are deliberately not stripped.
-fn collapse_hex_binary_whitespace(s: &str) -> &str {
-    s.trim_matches([' ', '\t', '\n', '\r'])
+fn validate_date_time(s: &str) -> bool {
+    let Some((date, time)) = s.split_once('T') else {
+        return false;
+    };
+    let date = date.strip_prefix('-').unwrap_or(date);
+    let Some((year, month_day)) = date.split_once('-') else {
+        return false;
+    };
+    if year.len() < 4
+        || (year.len() > 4 && year.starts_with('0'))
+        || !year.bytes().all(|digit| digit.is_ascii_digit())
+        || year == "0000"
+    {
+        return false;
+    }
+    let [m1, m2, b'-', d1, d2] = month_day.as_bytes() else {
+        return false;
+    };
+    let (Some(month), Some(day)) = (two_digits(&[*m1, *m2]), two_digits(&[*d1, *d2])) else {
+        return false;
+    };
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            // Divisibility is the same for either sign; use only the remainder
+            // so arbitrarily long years do not overflow.
+            let rem = year.bytes().fold(0u16, |rem, digit| {
+                (10 * rem + u16::from(digit - b'0')) % 400
+            });
+            let leap = rem == 0 || (rem.is_multiple_of(4) && !rem.is_multiple_of(100));
+            28 + u8::from(leap)
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day) && validate_time(time.as_bytes())
+}
+
+fn two_digits(s: &[u8]) -> Option<u8> {
+    match s {
+        [tens @ b'0'..=b'9', ones @ b'0'..=b'9'] => Some((tens - b'0') * 10 + (ones - b'0')),
+        _ => None,
+    }
+}
+
+fn hour_minute(s: &[u8]) -> Option<(u8, u8, &[u8])> {
+    let [h1, h2, b':', m1, m2, rest @ ..] = s else {
+        return None;
+    };
+    Some((two_digits(&[*h1, *h2])?, two_digits(&[*m1, *m2])?, rest))
+}
+
+fn validate_time(s: &[u8]) -> bool {
+    let Some((hour, minute, [b':', s1, s2, suffix @ ..])) = hour_minute(s) else {
+        return false;
+    };
+    let Some(second) = two_digits(&[*s1, *s2]) else {
+        return false;
+    };
+    if hour > 24 || minute > 59 || second > 60 || (hour == 24 && (minute != 0 || second != 0)) {
+        return false;
+    }
+    let timezone = if let [b'.', fraction @ ..] = suffix {
+        let digits = fraction
+            .iter()
+            .take_while(|digit| digit.is_ascii_digit())
+            .count();
+        let (fraction, rest) = fraction.split_at(digits);
+        if fraction.is_empty() || (hour == 24 && fraction.iter().any(|&digit| digit != b'0')) {
+            return false;
+        }
+        rest
+    } else {
+        suffix
+    };
+    match timezone {
+        [] | [b'Z'] => true,
+        [b'+' | b'-', offset @ ..] => hour_minute(offset).is_some_and(|(hour, minute, rest)| {
+            rest.is_empty() && minute <= 59 && (hour < 14 || (hour == 14 && minute == 0))
+        }),
+        _ => false,
+    }
 }
 
 fn validate_hex_binary(s: &str) -> bool {
@@ -1559,6 +1611,246 @@ mod tests {
             err,
             ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
         ));
+    }
+
+    fn check_temporal_lexicals(primitive: &str, accepted: &[&str], rejected: &[&str]) {
+        let schema = Schema::new();
+        let st = &schema.simple_types[primitive];
+        for text in accepted {
+            let result = validate_simple_type(&schema, st, &json!(text), "root");
+            assert!(result.is_ok(), "{primitive} {text:?}: {result:?}");
+        }
+        for text in rejected {
+            let result = validate_simple_type(&schema, st, &json!(text), "root");
+            assert!(
+                matches!(&result, Err(ValidationError::FacetViolation { path, facet, .. })
+                    if path == "root" && facet == "lexicalRepresentation"),
+                "{primitive} {text:?}: {result:?}"
+            );
+        }
+    }
+
+    fn check_shared_temporal_lexicals(accepted: &[&str], rejected: &[&str]) {
+        check_temporal_lexicals("xs:time", accepted, rejected);
+        let date_times = |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| format!("2024-02-29T{text}"))
+                .collect::<Vec<_>>()
+        };
+        let accepted = date_times(accepted);
+        let rejected = date_times(rejected);
+        check_temporal_lexicals(
+            "xs:dateTime",
+            &accepted.iter().map(String::as_str).collect::<Vec<_>>(),
+            &rejected.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn temporal_hours_seconds_and_fraction_boundaries() {
+        let zeros = "0".repeat(512);
+        check_shared_temporal_lexicals(
+            &[
+                "24:00:00Z",
+                "24:00:00.000Z",
+                "23:59:60Z",
+                "23:59:60.123456789Z",
+                "12:00:60.000Z",
+                &format!("24:00:00.{zeros}+05:30"),
+                &format!("12:00:60.{zeros}10"),
+            ],
+            &[
+                "24:00:01Z",
+                "24:01:00Z",
+                "24:00:60Z",
+                "25:00:00Z",
+                "12:60:00Z",
+                "12:00:61Z",
+                "12:00:00.Z",
+                "12:00:00.1.0Z",
+                "12:00:00.1aZ",
+                "12:00:00.1 0Z",
+                &format!("24:00:00.{zeros}1Z"),
+            ],
+        );
+    }
+
+    #[test]
+    fn temporal_timezones_are_optional_and_bounded() {
+        check_shared_temporal_lexicals(
+            &[
+                "12:00:00",
+                "12:00:00Z",
+                "12:00:00+00:00",
+                "12:00:00-00:00",
+                "12:00:00+05:30",
+                "12:00:00-13:59",
+                "12:00:00+14:00",
+                "12:00:00-14:00",
+            ],
+            &[
+                "12:00:00+14:01",
+                "12:00:00-14:01",
+                "12:00:00+15:00",
+                "12:00:00-15:00",
+                "12:00:00+05:60",
+                "12:00:00+5:00",
+                "12:00:00+0500",
+                "12:00:00z",
+            ],
+        );
+    }
+
+    #[test]
+    fn temporal_components_require_ascii_digits() {
+        check_shared_temporal_lexicals(
+            &[],
+            &[
+                "1２:00:00Z",
+                "12:0١:00Z",
+                "12:00:0１Z",
+                "12:00:00.１Z",
+                "12:00:00+0１:00",
+            ],
+        );
+        check_temporal_lexicals(
+            "xs:dateTime",
+            &[],
+            &["２０２４-02-29T12:00:00Z", "2024-02-2９T12:00:00Z"],
+        );
+    }
+
+    #[test]
+    fn temporal_year_and_gregorian_calendar_boundaries() {
+        check_temporal_lexicals(
+            "xs:dateTime",
+            &[
+                "0001-01-01T12:00:00Z",
+                "-0001-01-01T12:00:00Z",
+                "2000-02-29T12:00:00Z",
+                "2024-02-29T12:00:00Z",
+                "20260-09-30T12:00:00Z",
+                "-20260-04-30T12:00:00Z",
+                "1234567890123456789012340000-02-29T12:00:00Z",
+                "-1234567890123456789012340004-02-29T12:00:00Z",
+            ],
+            &[
+                "0000-01-01T12:00:00Z",
+                "-0000-01-01T12:00:00Z",
+                "+2024-01-01T12:00:00Z",
+                "999-01-01T12:00:00Z",
+                "02026-01-01T12:00:00Z",
+                "-02026-01-01T12:00:00Z",
+                "1900-02-29T12:00:00Z",
+                "2023-02-29T12:00:00Z",
+                "2024-02-30T12:00:00Z",
+                "2026-04-31T12:00:00Z",
+                "2026-09-31T12:00:00Z",
+                "2026-00-01T12:00:00Z",
+                "2026-13-01T12:00:00Z",
+                "2026-01-00T12:00:00Z",
+                "-1234567890123456789012340100-02-29T12:00:00Z",
+            ],
+        );
+    }
+
+    #[test]
+    fn temporal_whitespace_is_xml_only_and_only_at_the_edges() {
+        for (primitive, text) in [
+            ("xs:time", "12:00:00Z"),
+            ("xs:dateTime", "2024-02-29T12:00:00Z"),
+        ] {
+            check_temporal_lexicals(primitive, &[&format!(" \t\n\r{text}\r\n\t ")], &[]);
+            for space in ['\u{a0}', '\u{2003}', '\u{b}', '\u{c}', '\u{feff}'] {
+                check_temporal_lexicals(
+                    primitive,
+                    &[],
+                    &[&format!("{space}{text}"), &format!("{text}{space}")],
+                );
+            }
+            for space in [' ', '\t', '\n', '\r'] {
+                let prefix = text.strip_suffix('Z').unwrap();
+                check_temporal_lexicals(primitive, &[], &[&format!("{prefix}{space}Z")]);
+            }
+        }
+    }
+
+    fn temporal_schema() -> Schema {
+        crate::schema::parser::tests::parse_xsd(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:simpleType name="ZuluTime">
+    <xs:restriction base="xs:time"><xs:pattern value=".+Z"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="InheritedZuluTime"><xs:restriction base="ZuluTime"/></xs:simpleType>
+  <xs:complexType name="SampleType">
+    <xs:sequence>
+      <xs:element name="Time" type="ZuluTime" minOccurs="0"/>
+      <xs:element name="Inherited" type="InheritedZuluTime" minOccurs="0"/>
+      <xs:element name="Stamp" minOccurs="0">
+        <xs:simpleType>
+          <xs:restriction base="xs:dateTime"><xs:pattern value=".+Z"/></xs:restriction>
+        </xs:simpleType>
+      </xs:element>
+      <xs:element name="Label" minOccurs="0">
+        <xs:simpleType>
+          <xs:restriction base="xs:string"><xs:enumeration value=" padded "/></xs:restriction>
+        </xs:simpleType>
+      </xs:element>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="MessageType">
+    <xs:sequence><xs:element name="Samples" type="SampleType" maxOccurs="2"/></xs:sequence>
+  </xs:complexType>
+  <xs:element name="Message" type="MessageType"/>
+</xs:schema>"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn temporal_facets_see_the_normalized_lexical_value() {
+        let schema = temporal_schema();
+        let value = json!({"Message": {"Samples": [{
+            "Time": "\t12:00:00Z\r\n ",
+            "Inherited": " 24:00:00.000Z\t",
+            "Stamp": "\r2024-02-29T23:59:60.10Z\n",
+            "Label": " padded "
+        }]}});
+        assert_eq!(
+            validate_oms_json(&schema, &value),
+            Ok(ValidationResult {
+                message_name: "Message".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn temporal_restrictions_report_the_nested_member_path() {
+        let schema = temporal_schema();
+        for (member, value, expected_facet) in [
+            ("Time", " 12:00:00+05:30 ", "pattern"),
+            ("Inherited", "12:00:00", "pattern"),
+            ("Stamp", "2024-02-29T12:00:00-14:00", "pattern"),
+            ("Stamp", "2023-02-29T12:00:00Z", "lexicalRepresentation"),
+        ] {
+            let doc = json!({"Message": {"Samples": [{}, {(member): value}]}});
+            let result = validate_oms_json(&schema, &doc);
+            assert!(
+                matches!(&result, Err(ValidationError::FacetViolation { path, facet, .. })
+                    if path == &format!("Message.Samples[1].{member}") && facet == expected_facet),
+                "{result:?}"
+            );
+        }
+        let doc = json!({"Message": {"Samples": [{}, {"Stamp": 123}]}});
+        assert_eq!(
+            validate_oms_json(&schema, &doc),
+            Err(ValidationError::TypeMismatch {
+                path: "Message.Samples[1].Stamp".to_owned(),
+                expected: "string",
+                found: "number",
+            })
+        );
     }
 
     #[test]
@@ -2531,24 +2823,16 @@ mod tests {
             );
         }
 
-        // Padding is not admitted for the other lexically validated builtins.
+        // Temporal padding is covered by the xs:time and xs:dateTime tests.
+        // xs:date keeps its existing lexical rules unchanged.
         let builtins = Schema::new();
-        for (type_name, padded_value) in [
-            ("xs:dateTime", " 2026-10-07T14:30:00Z "),
-            ("xs:date", "\t2026-10-07\n"),
-            ("xs:time", " 14:30:00Z\r\n"),
-        ] {
-            let st = builtins.simple_types.get(type_name).expect(type_name);
-            let err =
-                validate_simple_type(&builtins, st, &json!(padded_value), "root").unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
-                ),
-                "{type_name} {padded_value:?}: {err:?}"
-            );
-        }
+        let date = &builtins.simple_types["xs:date"];
+        let err =
+            validate_simple_type(&builtins, date, &json!("\t2026-10-07\n"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
 
         // xs:base64Binary keeps its existing lexical rules unchanged.
         let b64_st = builtins
