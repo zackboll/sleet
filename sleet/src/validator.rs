@@ -2094,7 +2094,10 @@ mod tests {
     /// Parse a small schema with hexBinary restrictions through the production
     /// parser so facet compilation and caching behave as they do at runtime.
     fn hex_binary_schema() -> Schema {
-        crate::schema::parser::tests::parse_xsd(
+        let dir = tempfile::tempdir().expect("create temporary schema directory");
+        let path = dir.path().join("hex-binary.xsd");
+        std::fs::write(
+            &path,
             r#"<?xml version="1.0"?>
 <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <xs:simpleType name="Sha256HashType">
@@ -2138,7 +2141,8 @@ mod tests {
   <xs:element name="BinaryMessage" type="BinaryMessageType"/>
 </xs:schema>"#,
         )
-        .expect("hexBinary fixture should parse")
+        .expect("write hexBinary fixture");
+        crate::schema::parser::parse(&path).expect("hexBinary fixture should parse")
     }
 
     fn facet_failure(err: &ValidationError) -> (&str, &str) {
