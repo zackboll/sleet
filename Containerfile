@@ -1,7 +1,8 @@
 # All build args — defined once at the top.
 # CI overrides BUILDER_PREFIX/BUILDER_TAG to pull cached builder from registry.
 ARG BUILD_IMAGE=quay.io/almalinuxorg/almalinux:10.1-20260129
-ARG RUNTIME_IMAGE=quay.io/almalinuxorg/10-micro:10.1-20260129
+ARG RUNTIME_IMAGE=quay.io/almalinuxorg/10-micro:10.3-20261116@sha256:d14c8e94d217d8111718278a21208bea1371f6409a9ca3eecf9a065fb2c62483
+ARG RUNTIME_UPDATE_IMAGE=quay.io/almalinuxorg/almalinux:10.3-20261116@sha256:498b0b31dab82c3be22ac50efb8bf865adce85576495da20de8cedc48b29eec6
 ARG BASE_BUILDER_IMAGE=
 ARG BUILDER_PREFIX=
 ARG BUILDER_TAG=
@@ -129,8 +130,17 @@ RUN cargo build --locked --workspace --release \
 # CI builds: resolves to the registry image pushed by the build-builder job.
 FROM ${BUILDER_PREFIX}builder${BUILDER_TAG} AS builder-cache
 
+# ---- Runtime filesystem (AlmaLinux Micro, updated externally with DNF) ----
+FROM ${RUNTIME_IMAGE} AS runtime-base
+FROM ${RUNTIME_UPDATE_IMAGE} AS runtime-update
+COPY --from=runtime-base / /mnt/sys-root/
+COPY scripts/update-runtime-rpms.sh /tmp/update-runtime-rpms.sh
+RUN /bin/sh /tmp/update-runtime-rpms.sh
+
 # ---- Runtime ----
-FROM ${RUNTIME_IMAGE} AS runtime
+FROM scratch AS runtime
+COPY --from=runtime-update /mnt/sys-root/ /
+ENV PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ARG UCI_REPO
 ARG UCI_REF
 ARG UCI_SCHEMA_VERSION

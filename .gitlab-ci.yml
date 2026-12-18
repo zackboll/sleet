@@ -6,6 +6,8 @@ include:
   - component: $CI_SERVER_FQDN/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-service@v1.3.1
     inputs:
       project_name: "sleet"
+      # The component passes RUNTIME_IMAGE explicitly, overriding the Containerfile default.
+      runtime_image_base: "quay.io/almalinuxorg/10-micro:10.3-20261116@sha256:d14c8e94d217d8111718278a21208bea1371f6409a9ca3eecf9a065fb2c62483"
       publish_artifacts:
         - "/build/target/release/sleet"
 
