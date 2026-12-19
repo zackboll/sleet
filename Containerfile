@@ -1,7 +1,7 @@
 # All build args — defined once at the top.
 # CI overrides BUILDER_PREFIX/BUILDER_TAG to pull cached builder from registry.
 ARG BUILD_IMAGE=quay.io/almalinuxorg/almalinux:10.2-20261114
-ARG RUNTIME_IMAGE=quay.io/almalinuxorg/10-micro:10.2-20261114
+ARG RUNTIME_IMAGE=quay.io/almalinuxorg/10-micro:10.3-20261116@sha256:d14c8e94d217d8111718278a21208bea1371f6409a9ca3eecf9a065fb2c62483
 ARG DEV_BASE_IMAGE=dev
 ARG BASE_BUILDER_IMAGE=
 ARG BUILDER_PREFIX=
@@ -153,8 +153,19 @@ RUN sed -i \
 # CI builds: resolves to the registry image pushed by the build-builder job.
 FROM ${BUILDER_PREFIX}builder${BUILDER_TAG} AS builder-cache
 
+# ---- Runtime package maintenance (see docs/building-images.md) ----
+# AlmaLinux Micro has no package manager, so the matching full image updates it
+# with DNF --installroot. Only the updated Micro filesystem reaches the runtime.
+FROM ${RUNTIME_IMAGE} AS runtime-base
+FROM quay.io/almalinuxorg/almalinux:10.3-20261116@sha256:498b0b31dab82c3be22ac50efb8bf865adce85576495da20de8cedc48b29eec6 AS runtime-update
+COPY --from=runtime-base / /mnt/sys-root/
+COPY scripts/update-runtime-rpms.sh /tmp/update-runtime-rpms.sh
+RUN /bin/sh /tmp/update-runtime-rpms.sh
+
 # ---- Runtime ----
-FROM ${RUNTIME_IMAGE} AS runtime
+FROM scratch AS runtime
+COPY --from=runtime-update /mnt/sys-root/ /
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ARG CI_SERVER_FQDN=gitlab.com
 ARG OPEN_ARSENAL_NAMESPACE=open-arsenal
 ARG UCI_REPO=https://${CI_SERVER_FQDN}/${OPEN_ARSENAL_NAMESPACE}/uci/standard.git
